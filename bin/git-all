@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# git-all: run a git chore across every repository under a folder.
+# Works on Linux and macOS (bash 3.2+, BSD or GNU find).
+#
+#   git-all [-r root] [-d depth] [-n] <command> [args]
+#
+#   status          one line per repo: branch, ahead/behind, dirty file count
+#   pull            fetch --all --prune, ff-only pull of the current branch, then
+#                   fast-forward every other local branch that has an upstream
+#                   (no checkout, so a dirty tree is never touched)
+#   track           create a local tracking branch for every remote branch (origin/*)
+#   prune           delete local branches whose upstream is gone (after fetch --prune)
+#   exec '<cmd>'    run any shell command in each repo, e.g. git-all exec 'git log -1 --oneline'
+#   clone <owner>   clone every GitHub repo of <owner> that isn't already in root (needs gh)
+#
+#   -r root   folder to search (default: current dir)
+#   -d depth  how many folders deep repos can be (default: 3)
+#   -n        dry run for prune/track: print what would change
+set -uo pipefail
+
+root=. depth=3 dry=0
+usage() { sed -n '2,20s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+parse_opts() {
+  OPTIND=1
+  while getopts "r:d:nh" o; do
+    case $o in r) root=$OPTARG ;; d) depth=$OPTARG ;; n) dry=1 ;; h) usage ;; *) usage 2 ;; esac
+  done
+}
+# Flags may go before or after the command: `git-all -n prune` == `git-all prune -n`.
+parse_opts "$@"
+shift $((OPTIND - 1))
+cmd=${1:-status}
+shift || true
+parse_opts "$@"
+shift $((OPTIND - 1))
+
+default_branch() {
+  local b
+  b=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null) && { echo "${b#origin/}"; return; }
+  for b in main master; do git show-ref -q --verify "refs/heads/$b" && { echo "$b"; return; }; done
+  echo main
+}
+
+is_dirty() { [ -n "$(git status --porcelain --untracked-files=no)" ]; }
+
+do_status() {
+  local head dirty
+  head=$(git status -sb --porcelain | head -1 | sed 's/^## //')
+  dirty=$(git status --porcelain | wc -l | tr -d ' ')
+  [ "$dirty" = 0 ] && dirty=clean || dirty="$dirty changed"
+  printf '%-45s %-12s %s\n' "$repo" "$dirty" "$head"
+}
+
+do_pull() {
+  local cur b up
+  echo "==> $repo"
+  git fetch --all --prune -q || return 1
+  cur=$(git branch --show-current)
+  if [ -z "$cur" ]; then
+    echo "   detached HEAD, skipping pull"
+  elif is_dirty; then
+    echo "   uncommitted changes on $cur, skipping pull (git stash; git-all pull; git stash pop)"
+  elif git rev-parse -q --verify '@{u}' >/dev/null; then
+    git pull --ff-only -q || echo "   $cur has diverged from upstream, left alone"
+  fi
+  git for-each-ref --format='%(refname:short) %(upstream:short)' refs/heads |
+    while read -r b up; do
+      [ -z "$up" ] || [ "$b" = "$cur" ] && continue
+      git show-ref -q --verify "refs/remotes/$up" || continue # upstream deleted: see prune
+      # Fetching into a local ref from '.' only succeeds on a fast-forward.
+      git fetch -q . "refs/remotes/$up:refs/heads/$b" 2>/dev/null || echo "   $b has diverged from $up, left alone"
+    done
+}
+
+do_track() {
+  local r b
+  git fetch --all --prune -q
+  for r in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin); do
+    b=${r#origin/}
+    [ "$b" = HEAD ] || [ "$r" = origin ] && continue
+    git show-ref -q --verify "refs/heads/$b" && continue
+    if [ $dry = 1 ]; then echo "$repo: would track $r"; else git branch -q --track "$b" "$r" && echo "$repo: tracking $r"; fi
+  done
+}
+
+do_prune() {
+  local cur def b
+  git fetch --prune -q
+  cur=$(git branch --show-current)
+  def=$(default_branch)
+  # Only branches that HAD an upstream which is now deleted; never-pushed branches are kept.
+  git for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads | awk '$2 == "[gone]" {print $1}' |
+    while read -r b; do
+      [ "$b" = "$cur" ] || [ "$b" = "$def" ] && continue
+      if [ $dry = 1 ]; then echo "$repo: would delete $b"; else git branch -D "$b" | sed "s|^|$repo: |"; fi
+    done
+}
+
+do_exec() { echo "==> $repo"; eval "$exec_cmd"; }
+
+case $cmd in
+  status | pull | track | prune) ;;
+  exec)
+    exec_cmd=${1:?exec needs a command, e.g. git-all exec 'git log -1 --oneline'}
+    ;;
+  clone)
+    owner=${1:?clone needs a GitHub user or org}
+    command -v gh >/dev/null || { echo "clone needs the GitHub CLI (gh)" >&2; exit 1; }
+    cd "$root" || exit 1
+    gh repo list "$owner" --limit 1000 --json name,sshUrl --jq '.[] | "\(.name) \(.sshUrl)"' |
+      while read -r name url; do
+        [ -e "$name" ] && continue
+        echo "==> cloning $name"
+        git clone -q "$url" "$name" </dev/null
+      done
+    exit
+    ;;
+  *) usage 2 ;;
+esac
+
+# Skips dependency folders and dot-folders (.nvm, .cache, ...) so tool checkouts aren't treated as projects.
+find "$root" -maxdepth $((depth + 1)) \( -name node_modules -o -name venv -o -name vendor -o \( -name '.?*' ! -name .git \) \) -prune \
+  -o -name .git -print -prune 2>/dev/null | sort |
+  while IFS= read -r g; do
+    repo=${g%/.git}
+    repo=${repo#./}
+    (cd "$repo" && "do_$cmd") </dev/null || echo "!! $repo: $cmd failed" >&2
+  done

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Update a pull request's title and/or body without going through `gh pr edit`.
+#
+# WHY THIS EXISTS
+# ---------------
+# `gh pr edit` unconditionally asks GraphQL for `repository.pullRequest.projectCards`
+# while assembling its payload. GitHub sunset Projects (classic) — see
+# https://github.blog/changelog/2024-05-23-sunset-notice-projects-classic/ — so that
+# field now returns an error and the whole command fails:
+#
+#   GraphQL: Projects (classic) is being deprecated in favor of the new Projects
+#   experience ... (repository.pullRequest.projectCards)
+#
+# Nothing is wrong with the repository, the PR, or the token. It is the pinned CLI:
+# this machine has gh 2.45.0 from Ubuntu ESM and `apt-cache policy gh` shows the
+# candidate is the same version, so apt will never move it forward. Upstream fixed
+# this after 2.45.
+#
+# The failure is confusing because it is PARTIAL. Read paths are fine —
+# `gh pr view --json number,title` works, `gh pr checks` works, `gh pr create` works —
+# so the CLI looks healthy right up until an edit silently does nothing. The command
+# exits non-zero, but in a pipeline ending `| tail -2` that is easy to miss, and the PR
+# is simply left on its old body.
+#
+# THE FIX, IN ORDER OF PREFERENCE
+#   1. Install gh from GitHub's own apt repo (needs sudo — ask the operator):
+#        curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+#          | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
+#        echo "deb [signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] \
+#          https://cli.github.com/packages stable main" \
+#          | sudo tee /etc/apt/sources.list.d/github-cli.list
+#        sudo apt update && sudo apt install gh
+#   2. Until then, use this script. It calls the REST API, which has no Projects
+#      dependency at all, so it is unaffected now and by any further GraphQL churn.
+#
+# USAGE
+#   gh-pr-update <pr-number> [--title <title>] [--body-file <path>]
+#
+#   gh-pr-update 744 --body-file /tmp/pr.md
+#   gh-pr-update 744 --title "feat: something" --body-file /tmp/pr.md
+set -euo pipefail
+
+PR_NUMBER="${1:-}"
+shift || true
+TITLE=""
+BODY_FILE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --title)     TITLE="${2:-}";     shift 2 ;;
+    --body-file) BODY_FILE="${2:-}"; shift 2 ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z "$PR_NUMBER" ]]; then
+  echo "Usage: $0 <pr-number> [--title <title>] [--body-file <path>]" >&2
+  exit 2
+fi
+if [[ -z "$TITLE" && -z "$BODY_FILE" ]]; then
+  echo "Nothing to do: pass --title and/or --body-file." >&2
+  exit 2
+fi
+if [[ -n "$BODY_FILE" && ! -f "$BODY_FILE" ]]; then
+  echo "Body file not found: $BODY_FILE" >&2
+  exit 2
+fi
+
+# Resolve owner/repo from the checkout rather than hardcoding it, so the script works
+# in a fork. `--json` on a repo query touches no Projects field, so it is safe here.
+REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+
+ARGS=(api -X PATCH "repos/${REPO}/pulls/${PR_NUMBER}")
+[[ -n "$TITLE"     ]] && ARGS+=(-f "title=${TITLE}")
+# -F field=@file streams the file as a string value, so a body containing backticks,
+# newlines or $ is passed through untouched. Building it into a -f string would invite
+# the shell to interpret it.
+[[ -n "$BODY_FILE" ]] && ARGS+=(-F "body=@${BODY_FILE}")
+
+gh "${ARGS[@]}" --jq '"updated: " + .html_url'
+
+# Verify rather than trust the exit code: this whole script exists because a command
+# that appeared to succeed had not changed anything.
+if [[ -n "$BODY_FILE" ]]; then
+  REMOTE_LEN="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.body | length')"
+  LOCAL_LEN="$(wc -c < "$BODY_FILE" | tr -d ' ')"
+  echo "body length — local ${LOCAL_LEN}, remote ${REMOTE_LEN}"
+  if [[ "$REMOTE_LEN" -eq 0 ]]; then
+    echo "WARNING: remote body is empty — the update did not land." >&2
+    exit 1
+  fi
+fi

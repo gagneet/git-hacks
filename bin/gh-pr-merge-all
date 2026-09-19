@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Merge every open PR in the current GitHub repo, oldest first, one at a time:
+# mark drafts ready, wait until mergeable, wait for checks, merge, delete the branch.
+#
+#   gh-pr-merge-all [-n] [-m merge|squash|rebase] [-f min-pr-number] [-a assignee]
+#
+#   -n   dry run: list what would be merged
+#   -m   merge method (default: merge)
+#   -f   skip PRs numbered below this
+#   -a   assign each PR to this user before merging
+set -euo pipefail
+
+dry=0 method=merge from=0 assignee=""
+while getopts "nm:f:a:h" o; do
+  case $o in
+  n) dry=1 ;; m) method=$OPTARG ;; f) from=$OPTARG ;; a) assignee=$OPTARG ;;
+  *) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  esac
+done
+
+prs=$(gh pr list --state open --limit 200 --json number,title,createdAt \
+  --jq 'sort_by(.createdAt)[] | "\(.number)\t\(.title)"')
+
+# Read the list on fd 3 so gh calls inside the loop can't swallow it from stdin.
+while IFS=$'\t' read -r -u 3 num title; do
+  [ -n "$num" ] && ((num >= from)) || continue
+  echo "=== PR #$num: $title"
+  ((dry)) && continue
+
+  [ "$(gh pr view "$num" --json isDraft --jq .isDraft)" = true ] && gh pr ready "$num"
+  [ -n "$assignee" ] && gh pr edit "$num" --add-assignee "$assignee" >/dev/null 2>&1 || true
+
+  tries=0
+  until [ "$(gh pr view "$num" --json mergeable --jq .mergeable)" = MERGEABLE ]; do
+    # A real conflict never becomes mergeable; don't wait on it forever.
+    ((++tries > 24)) && { echo "PR #$num still not mergeable after 2 min, skipping"; continue 2; }
+    sleep 5
+  done
+
+  case $(gh pr checks "$num" 2>&1 || true) in
+    *"no checks reported"*) ;;
+    *) gh pr checks "$num" --watch --fail-fast || { echo "PR #$num checks failed, skipping"; continue; } ;;
+  esac
+
+  gh pr merge "$num" "--$method" --delete-branch
+  echo "$(date '+%F %T') merged #$num $title" >>merge-log.txt
+  sleep 3
+done 3<<<"$prs"
