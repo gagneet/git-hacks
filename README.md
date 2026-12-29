@@ -80,8 +80,10 @@ PowerShell equivalent: `powershell/GitAll.ps1 status|pull|prune|track|exec|clone
 The health reports cover CPU, memory, disk, I/O, top processes, failed systemd
 units / brew services, timers, pm2, Docker and listening ports.
 
-Maintenance on Ubuntu: reap zombies, apt upgrade + autoremove, old snap revisions,
-Docker/MicroK8s prune, journal older than 7 days. On macOS: Homebrew
+Maintenance on Ubuntu: report zombies and their parents, apt upgrade + autoremove,
+old snap revisions, Docker prune, journal older than 7 days. APT upgrades are
+skipped if package indexes fail to refresh; MicroK8s images require manual review.
+On macOS: Homebrew
 upgrade/cleanup, lists (doesn't install) macOS updates, Docker prune, npm/pip
 caches, Xcode DerivedData, stale user caches, DNS flush.
 

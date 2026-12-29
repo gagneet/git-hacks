@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LOGFILE="/var/log/ubuntu-maintenance.log"
+if [[ $EUID -ne 0 ]]; then
+    echo "Run this script as root (for example: sudo $0)." >&2
+    exit 1
+fi
+
+LOGFILE="${MAINTENANCE_LOGFILE:-/var/log/ubuntu-maintenance.log}"
+ZOMBIE_LOGFILE="${MAINTENANCE_ZOMBIE_LOGFILE:-/var/log/zombie-offenders.log}"
 exec > >(tee -a "$LOGFILE") 2>&1
+
+failures=0
+warnings=0
 
 echo "====================================================="
 echo " Ubuntu Server Maintenance Script - $(date)"
@@ -17,6 +26,7 @@ run_step() {
         echo "   ✔ Success"
     else
         echo "   ❌ Failed: $description"
+        failures=$((failures + 1))
         return 1
     fi
 }
@@ -25,161 +35,111 @@ echo "Running as: $(whoami)"
 echo "Logging to: $LOGFILE"
 
 # -------------------------------
-# 0. Reap zombie (defunct) processes with diagnostics
+# 0. Report zombie (defunct) processes
 # -------------------------------
 # Zombies are already-dead processes waiting for their parent to collect
-# their exit status via wait() - they can't be kill -9'd directly. Nudging
-# the parent with SIGCHLD prompts a well-behaved parent to reap them; if
-# SIGCHLD doesn't clear them, the parent itself is stuck and needs attention.
+# their exit status via wait(). Maintenance cannot safely reap another
+# process's children or infer a safe service to restart from a PID.
 
-reap_zombies() {
-    local zombies
-    zombies=$(ps -eo pid,ppid,stat,comm | awk '$3 ~ /Z/ {print $1, $2, $4}')
+report_zombies() {
+    local zombies pid ppid comm parent_comm
+    zombies=$(ps -eo pid,ppid,stat,comm | awk '$3 ~ /Z/ {print $1, $2, $4}') || return 1
 
     if [[ -z "$zombies" ]]; then
         echo "   No zombie processes found."
         return 0
     fi
 
-    echo "   Found zombie process(es):"
-    echo "$zombies" | while read -r pid ppid comm; do
-        echo "     - PID $pid ($comm), parent PID $ppid"
-    done
+    echo "   ⚠ Found zombie process(es); inspect the parent application if they persist:"
+    while read -r pid ppid comm; do
+        parent_comm=$(ps -o comm= -p "$ppid" 2>/dev/null || true)
+        parent_comm=${parent_comm:-unknown}
+        echo "     - PID $pid ($comm), parent PID $ppid ($parent_comm)"
+        printf '%s zombie_pid=%s command=%s parent_pid=%s parent_command=%s\n' \
+            "$(date --iso-8601=seconds)" "$pid" "$comm" "$ppid" "$parent_comm" >> "$ZOMBIE_LOGFILE" || return 1
+    done <<< "$zombies"
 
-    # Log offenders for trend analysis
-    echo "$zombies" | awk '{print $2}' | sort -u | while read -r ppid; do
-        echo "$(date) parent_pid=$ppid" >> /var/log/zombie-offenders.log
-    done
-
-    # Try to prompt parents to reap
-    echo "$zombies" | awk '{print $2}' | sort -u | while read -r ppid; do
-        local parent_comm
-        parent_comm=$(ps -o comm= -p "$ppid" 2>/dev/null || echo "unknown")
-        echo "   Sending SIGCHLD to parent PID $ppid ($parent_comm) to prompt reap"
-        sudo kill -s SIGCHLD "$ppid" 2>/dev/null || true
-    done
-
-    sleep 2
-
-    local remaining
-    remaining=$(ps -eo pid,ppid,stat,comm | awk '$3 ~ /Z/ {print $1, $2, $4}')
-
-    if [[ -z "$remaining" ]]; then
-        echo "   ✔ All zombies reaped after SIGCHLD"
-        return 0
-    fi
-
-    echo "   ⚠ Zombies still present after SIGCHLD - parent process may be stuck:"
-    echo "$remaining" | while read -r pid ppid comm; do
-        echo "     - PID $pid ($comm), parent PID $ppid still not reaping"
-
-        # Capture a short strace snapshot for later analysis
-        if ps -p "$ppid" >/dev/null 2>&1; then
-            echo "       Capturing strace snapshot for parent PID $ppid"
-            sudo strace -p "$ppid" -tt -T -o "/var/log/strace-$ppid.log" -f -e trace=all -s 200 -q &
-            sleep 2
-            kill $! 2>/dev/null || true
-        fi
-
-        # Try to map parent to a systemd unit and restart it
-        local unit
-        unit=$(systemctl status | awk -v pid="$ppid" '$0 ~ pid {print $1}' | head -n1 || true)
-
-        if [[ -n "${unit:-}" ]]; then
-            echo "       Attempting systemd restart of unit: $unit"
-            sudo systemctl restart "$unit" || echo "       Failed to restart $unit"
-        else
-            echo "       No clear systemd unit for parent PID $ppid; consider manual investigation."
-        fi
-    done
-
-    echo "   ⚠ Persistent zombies detected; see /var/log/zombie-offenders.log and /var/log/strace-*.log"
-    # Non-zero return so a scheduler/monitor can alert on this
-    return 1
+    warnings=$((warnings + 1))
 }
 
-run_step "Checking for and reaping zombie processes" reap_zombies || echo "Zombie handling reported issues."
+run_step "Checking for zombie processes" report_zombies || true
 
 # -------------------------------
-# 1. Update package lists
+# 1. Update packages
 # -------------------------------
-run_step "Updating APT package lists" \
-    sudo apt update -y
-
-# -------------------------------
-# 2. Upgrade system packages
-# -------------------------------
-run_step "Upgrading system packages" \
-    sudo apt full-upgrade -y
-
-# -------------------------------
-# 3. Remove unused packages
-# -------------------------------
-run_step "Removing unused APT packages" \
-    sudo apt autoremove -y
-
-run_step "Cleaning APT cache" \
-    sudo apt autoclean -y
-
-# -------------------------------
-# 4. Clean old kernels
-# -------------------------------
-run_step "Removing old kernels (safe)" \
-    sudo apt autoremove --purge -y
-
-# -------------------------------
-# 5. Clean Snap revisions
-# -------------------------------
-if command -v snap >/dev/null 2>&1; then
-    run_step "Cleaning old Snap revisions" \
-        sudo snap set system refresh.retain=2
-    # A "run_step ... \" followed by a comment line ends the call there, so the
-    # cleanup ran outside run_step and was always reported as success. Wrap it instead.
-    remove_disabled_snaps() {
-        snap list --all | awk '/disabled/{print $1, $3}' | while read -r snapname revision; do
-            sudo snap remove "$snapname" --revision="$revision"
-        done
-    }
-    run_step "Removing disabled Snap revisions" remove_disabled_snaps
+# apt-get may otherwise return success when a repository fails and old indexes
+# are reused. Do not upgrade against stale indexes after an update failure.
+if run_step "Updating APT package lists" \
+    apt-get -o APT::Update::Error-Mode=any update; then
+    if run_step "Upgrading system packages" apt-get full-upgrade -y; then
+        run_step "Removing unused APT packages and old kernels" apt-get autoremove --purge -y || true
+        run_step "Cleaning APT cache" apt-get autoclean || true
+    else
+        echo "   Skipping APT cleanup because the upgrade failed."
+    fi
+else
+    echo "   Skipping APT upgrade and cleanup because package lists did not refresh."
 fi
 
 # -------------------------------
-# 6. Clean Docker (if installed)
+# 2. Clean old Snap revisions
+# -------------------------------
+remove_disabled_snaps() {
+    local revisions snapname revision
+    revisions=$(snap list --all) || return 1
+    revisions=$(awk 'NR > 1 && $4 ~ /disabled/ {print $1, $3}' <<< "$revisions")
+    if [[ -z "$revisions" ]]; then
+        echo "   No disabled Snap revisions found."
+        return 0
+    fi
+    while read -r snapname revision; do
+        snap remove "$snapname" --revision="$revision" || return 1
+    done <<< "$revisions"
+}
+
+if command -v snap >/dev/null 2>&1; then
+    run_step "Limiting retained Snap revisions" snap set system refresh.retain=2 || true
+    run_step "Removing disabled Snap revisions" remove_disabled_snaps || true
+fi
+
+# -------------------------------
+# 3. Clean Docker (if installed)
 # -------------------------------
 if command -v docker >/dev/null 2>&1; then
-    run_step "Cleaning Docker unused images/containers" \
-        sudo docker system prune -af
+    run_step "Cleaning Docker unused images/containers" docker system prune -af || true
 fi
 
 # -------------------------------
-# 7. Clean MicroK8s (if installed)
+# 4. MicroK8s
 # -------------------------------
+# Deleting every image returned by 'ctr images ls -q' can disrupt workloads.
 if command -v microk8s >/dev/null 2>&1; then
-    prune_microk8s_images() { sudo microk8s ctr images ls -q | xargs -r sudo microk8s ctr images rm; }
-    run_step "Cleaning MicroK8s unused images" prune_microk8s_images
+    echo "   MicroK8s images left in place; review unused images manually."
 fi
 
 # -------------------------------
-# 8. Clean journal logs
+# 5. Clean journal logs
 # -------------------------------
-run_step "Cleaning journal logs older than 7 days" \
-    sudo journalctl --vacuum-time=7d
+run_step "Cleaning journal logs older than 7 days" journalctl --vacuum-time=7d || true
 
 # -------------------------------
-# 9. Check disk usage
+# 6. Check disk usage
 # -------------------------------
 echo -e "\n📊 Disk usage summary:"
-df -h /
+run_step "Reporting root filesystem usage" df -h / || true
 
 # -------------------------------
-# 10. LVM free space report
+# 7. LVM free space report
 # -------------------------------
 if command -v lvs >/dev/null 2>&1; then
     echo -e "\n📦 LVM Volume Report:"
-    sudo vgs
-    sudo lvs
+    run_step "Reporting volume groups" vgs || true
+    run_step "Reporting logical volumes" lvs || true
 fi
 
-echo -e "\n🎉 Maintenance complete!"
-echo "Log saved to: $LOGFILE"
 echo "====================================================="
+echo "Maintenance finished: $failures failed step(s), $warnings warning(s)."
+echo "Log saved to: $LOGFILE"
+if ((failures > 0)); then
+    exit 1
+fi
